@@ -1,0 +1,174 @@
+name: Deploy DartappLevi
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      clear_database:
+        description: "Wis spelers, wedstrijden en beurten op productie"
+        required: true
+        default: false
+        type: boolean
+
+# Ensure only one deployment runs at a time to prevent race conditions
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to Production
+    runs-on: [self-hosted, thijn-server-new]
+
+    env:
+      DEPLOY_PATH: /var/www/DartappLevi
+      SERVICE_NAME: dartapp.service
+      KEEP_RELEASES: 5
+      PORT: 8000
+      CHECKOUT_PATH: ${{ github.workspace }}/checkout-${{ github.run_id }}
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          path: checkout-${{ github.run_id }}
+
+      - name: Validate Python Syntax
+        run: |
+          python3 -m compileall -q \
+            "${{ env.CHECKOUT_PATH }}/app.py" \
+            "${{ env.CHECKOUT_PATH }}/dartapp"
+
+      - name: Prepare Deployment Directories
+        run: |
+          mkdir -p "${{ env.DEPLOY_PATH }}/releases"
+          mkdir -p "${{ env.DEPLOY_PATH }}/shared"
+
+      - name: Setup & Update Python Virtualenv
+        run: |
+          if [ ! -d "${{ env.DEPLOY_PATH }}/venv" ]; then
+            python3 -m venv "${{ env.DEPLOY_PATH }}/venv"
+          fi
+          "${{ env.DEPLOY_PATH }}/venv/bin/pip" install --upgrade pip
+          "${{ env.DEPLOY_PATH }}/venv/bin/pip" install -r "${{ env.CHECKOUT_PATH }}/requirements.txt"
+
+      - name: Create Release Directory
+        id: release-dir
+        run: |
+          RELEASE_ID=$(date +%Y%m%d%H%M%S)
+          RELEASE_PATH="${{ env.DEPLOY_PATH }}/releases/$RELEASE_ID"
+          echo "RELEASE_ID=$RELEASE_ID" >> "$GITHUB_OUTPUT"
+          echo "RELEASE_PATH=$RELEASE_PATH" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RELEASE_PATH"
+
+      - name: Sync Artifacts to Release Directory
+        run: |
+          rsync -a \
+            --exclude='.git' \
+            --exclude='.github' \
+            --exclude='__pycache__' \
+            --exclude='*.pyc' \
+            --exclude='devil_darts_lopik.db' \
+            --exclude='venv' \
+            --exclude='releases' \
+            --exclude='shared' \
+            --exclude='current' \
+            "${{ env.CHECKOUT_PATH }}/" "${{ steps.release-dir.outputs.RELEASE_PATH }}/"
+
+      - name: Link Shared Resources
+        run: |
+          RELEASE_PATH="${{ steps.release-dir.outputs.RELEASE_PATH }}"
+          
+          # Ensure persistent SQLite DB exists in shared
+          if [ ! -f "${{ env.DEPLOY_PATH }}/shared/devil_darts_lopik.db" ]; then
+            touch "${{ env.DEPLOY_PATH }}/shared/devil_darts_lopik.db"
+          fi
+          
+          # Symlink shared DB into release directory
+          ln -sfn "${{ env.DEPLOY_PATH }}/shared/devil_darts_lopik.db" "$RELEASE_PATH/devil_darts_lopik.db"
+
+      - name: Set Release Permissions
+        run: |
+          chmod -R 775 "${{ steps.release-dir.outputs.RELEASE_PATH }}"
+
+      - name: Activate New Release (Atomic Swap)
+        run: |
+          ln -sfn "${{ steps.release-dir.outputs.RELEASE_PATH }}" "${{ env.DEPLOY_PATH }}/current"
+
+      - name: Restart Application Service
+        run: |
+          sudo systemctl restart "${{ env.SERVICE_NAME }}"
+
+      - name: Clear Live Tournament Database
+        if: ${{ inputs.clear_database }}
+        run: |
+          python3 - <<'PY'
+          import sqlite3
+
+          db_path = "/var/www/DartappLevi/shared/devil_darts_lopik.db"
+          conn = sqlite3.connect(db_path)
+          conn.execute("DELETE FROM players")
+          conn.execute("DELETE FROM player_directory")
+          conn.execute("DELETE FROM matches")
+          conn.execute("DELETE FROM throws")
+          conn.execute("UPDATE settings SET status = 'setup' WHERE id = 1")
+          conn.commit()
+
+          counts = {
+              "players": conn.execute("SELECT COUNT(*) FROM players").fetchone()[0],
+              "player_directory": conn.execute("SELECT COUNT(*) FROM player_directory").fetchone()[0],
+              "matches": conn.execute("SELECT COUNT(*) FROM matches").fetchone()[0],
+              "throws": conn.execute("SELECT COUNT(*) FROM throws").fetchone()[0],
+          }
+          status = conn.execute(
+              "SELECT status FROM settings WHERE id = 1"
+          ).fetchone()
+          conn.close()
+
+          print(f"Cleared live tournament data: {counts}")
+          print(f"Tournament status: {status[0] if status else 'missing'}")
+          PY
+
+      - name: Health Check
+        run: |
+          echo "Verifying application service status..."
+          sleep 2
+          
+          if ! sudo systemctl is-active --quiet "${{ env.SERVICE_NAME }}"; then
+            echo "::error::Service ${{ env.SERVICE_NAME }} failed to start!"
+            sudo journalctl -u "${{ env.SERVICE_NAME }}" -n 50 --no-pager
+            exit 1
+          fi
+
+          echo "Verifying HTTP endpoint on port ${{ env.PORT }}..."
+          HEALTHY=false
+          for i in {1..15}; do
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:${{ env.PORT }}/" || true)
+            if [ "$HTTP_CODE" = "200" ]; then
+              echo "Health check succeeded: HTTP 200 OK (attempt $i)"
+              HEALTHY=true
+              break
+            fi
+            echo "Waiting for app to respond (status: $HTTP_CODE)... attempt $i/15"
+            sleep 1
+          done
+
+          if [ "$HEALTHY" != "true" ]; then
+            echo "::error::Health check failed! App did not return HTTP 200."
+            sudo journalctl -u "${{ env.SERVICE_NAME }}" -n 50 --no-pager
+            exit 1
+          fi
+
+      - name: Cleanup Old Releases
+        if: always()
+        run: |
+          cd "${{ env.DEPLOY_PATH }}/releases"
+          # Keep the most recent N releases and delete older ones
+          ls -dt */ 2>/dev/null | tail -n +$((${{ env.KEEP_RELEASES }} + 1)) | xargs -r rm -rf
+
+      - name: Cleanup Checkout Workspace
+        if: always()
+        run: |
+          rm -rf "${{ env.CHECKOUT_PATH }}"
